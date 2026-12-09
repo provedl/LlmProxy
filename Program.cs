@@ -796,11 +796,20 @@ async Task HandleResponsesApiAsync(HttpContext ctx)
             ? maxTokEl.GetInt32()
             : 16384;
 
-        // 转换 input → Anthropic messages
-        var messages = ConvertResponsesInputToMessages(root, logger);
+        // 解析 reasoning 参数（OpenAI Responses API 的思考控制）
+        string? reasoningEffort = null;
+        if (root.TryGetProperty("reasoning", out var reasoningEl) && reasoningEl.ValueKind == JsonValueKind.Object)
+        {
+            reasoningEffort = reasoningEl.TryGetProperty("effort", out var effortEl) && effortEl.ValueKind == JsonValueKind.String
+                ? effortEl.GetString()
+                : "medium";
+        }
 
-        // 转换 tools
-        var tools = ConvertResponsesToolsToAnthropic(root);
+        // 收集 tools（顶层 tools + input 中的 additional_tools，支持 namespace/custom/tool_search）
+        var (tools, toolLookup) = BuildResponsesToolRegistry(root, logger);
+
+        // 转换 input → Anthropic messages
+        var messages = ConvertResponsesInputToMessages(root, toolLookup, logger);
 
         // 构造 Anthropic Messages API 请求
         var anthropicRequest = new Dictionary<string, object?>
@@ -819,6 +828,26 @@ async Task HandleResponsesApiAsync(HttpContext ctx)
             anthropicRequest["tools"] = tools;
         }
 
+        // 转换 OpenAI reasoning.effort → Anthropic adaptive thinking（Kiro claude-sonnet-4.6 通过 additionalModelRequestFields 支持）
+        if (!string.IsNullOrEmpty(reasoningEffort) && !reasoningEffort.Equals("none", StringComparison.OrdinalIgnoreCase))
+        {
+            var mappedEffort = reasoningEffort.ToLowerInvariant() switch
+            {
+                "minimal" or "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "xhigh" or "max" or "ultra" => "max",
+                _ => "medium"
+            };
+            anthropicRequest["thinking"] = new Dictionary<string, object?> { ["type"] = "adaptive", ["display"] = "summarized" };
+            anthropicRequest["output_config"] = new Dictionary<string, object?> { ["effort"] = mappedEffort };
+            if (maxTokens < 16384)
+            {
+                anthropicRequest["max_tokens"] = 16384;
+            }
+            logger.LogInformation("Responses API: reasoning.effort={Effort} → adaptive thinking effort={Mapped}", reasoningEffort, mappedEffort);
+        }
+
         var anthropicRequestJson = JsonSerializer.Serialize(anthropicRequest);
         logger.LogInformation("Responses API → Anthropic Messages 转换完成, model={Model}, messages={Count}", model, messages.Count);
 
@@ -835,7 +864,7 @@ async Task HandleResponsesApiAsync(HttpContext ctx)
                 ? await ForwardToKiroApiAsync(
                     body, kiroNodeCommand, kiroHelperPath, kiroRegion, kiroEndpoint,
                     kiroTokenFilePath, kiroRegistrationCacheDirectory,
-                    kiroContentCollectionEnabled, kiroAgentMode, logger, ctx.RequestAborted)
+                    kiroContentCollectionEnabled, kiroAgentMode, logger, ctx.RequestAborted, defaultModel)
                 : await ForwardToAnthropicAsync(
                     ctx, body, upstreamBaseUrl, upstreamApiKey, maxRetries,
                     clientFactory, logger, ctx.RequestAborted);
@@ -876,11 +905,11 @@ async Task HandleResponsesApiAsync(HttpContext ctx)
         // 将 Anthropic 响应转换为 Responses API 格式
         if (wantsStream)
         {
-            await WriteResponsesApiStreaming(ctx, result.Body, model, logger);
+            await WriteResponsesApiStreaming(ctx, result.Body, model, toolLookup, logger);
         }
         else
         {
-            var responsesApiResponse = ConvertAnthropicToResponsesApi(result.Body, model, logger);
+            var responsesApiResponse = ConvertAnthropicToResponsesApi(result.Body, model, toolLookup, logger);
             ctx.Response.ContentType = "application/json";
             await ctx.Response.WriteAsync(responsesApiResponse);
         }
@@ -890,7 +919,7 @@ async Task HandleResponsesApiAsync(HttpContext ctx)
 /// <summary>
 /// 将 Responses API 的 input 字段转换为 Anthropic Messages 格式
 /// </summary>
-static List<Dictionary<string, object?>> ConvertResponsesInputToMessages(JsonElement root, Microsoft.Extensions.Logging.ILogger logger)
+static List<Dictionary<string, object?>> ConvertResponsesInputToMessages(JsonElement root, Dictionary<string, ResponsesToolMeta> toolLookup, Microsoft.Extensions.Logging.ILogger logger)
 {
     var messages = new List<Dictionary<string, object?>>();
 
@@ -919,6 +948,12 @@ static List<Dictionary<string, object?>> ConvertResponsesInputToMessages(JsonEle
     {
         var type = item.TryGetProperty("type", out var typeEl) ? typeEl.GetString() : null;
         var role = item.TryGetProperty("role", out var roleEl) ? roleEl.GetString() : null;
+
+        // 非对话项：additional_tools 已在 BuildResponsesToolRegistry 处理；reasoning/compaction 无法回放给 Kiro
+        if (type is "additional_tools" or "reasoning" or "compaction" or "item_reference")
+        {
+            continue;
+        }
 
         // 处理 message 类型（有 role 的项）
         if (role != null || type == "message")
@@ -1044,45 +1079,73 @@ static List<Dictionary<string, object?>> ConvertResponsesInputToMessages(JsonEle
                 }
             }
         }
-        // 处理 function_call 类型 → 映射为 assistant 的 tool_use
-        else if (type == "function_call")
+        // 处理 function_call / custom_tool_call / tool_search_call → assistant 的 tool_use
+        else if (type is "function_call" or "custom_tool_call" or "tool_search_call")
         {
             var callId = item.TryGetProperty("call_id", out var cidEl) ? cidEl.GetString() ?? "" : "";
-            var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
-            
-            // arguments 可能是 string（JSON 字符串）或直接是 object/array
-            string argumentsRaw = "{}";
-            if (item.TryGetProperty("arguments", out var argsEl))
+            if (string.IsNullOrEmpty(callId) && item.TryGetProperty("id", out var idEl2) && idEl2.ValueKind == JsonValueKind.String)
             {
-                argumentsRaw = argsEl.ValueKind == JsonValueKind.String
-                    ? argsEl.GetString() ?? "{}"
-                    : argsEl.GetRawText();
+                callId = idEl2.GetString() ?? "";
             }
+            var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
+            var ns = item.TryGetProperty("namespace", out var nsEl) && nsEl.ValueKind == JsonValueKind.String ? nsEl.GetString() : null;
+            if (type == "tool_search_call") name = "tool_search";
+            var anthropicName = ResolveAnthropicToolName(name, ns, toolLookup);
 
             object? parsedInput;
-            try
+            if (type == "custom_tool_call")
             {
-                parsedInput = JsonSerializer.Deserialize<object>(argumentsRaw);
+                var rawInput = item.TryGetProperty("input", out var inEl)
+                    ? (inEl.ValueKind == JsonValueKind.String ? inEl.GetString() ?? "" : inEl.GetRawText())
+                    : "";
+                parsedInput = new Dictionary<string, object?> { ["input"] = rawInput };
             }
-            catch
+            else
             {
-                parsedInput = new { raw = argumentsRaw };
+                // arguments 可能是 string（JSON 字符串）或直接是 object/array
+                string argumentsRaw = "{}";
+                if (item.TryGetProperty("arguments", out var argsEl))
+                {
+                    argumentsRaw = argsEl.ValueKind == JsonValueKind.String
+                        ? argsEl.GetString() ?? "{}"
+                        : argsEl.GetRawText();
+                }
+                try
+                {
+                    parsedInput = JsonSerializer.Deserialize<object>(string.IsNullOrWhiteSpace(argumentsRaw) ? "{}" : argumentsRaw);
+                }
+                catch
+                {
+                    parsedInput = new Dictionary<string, object?> { ["raw"] = argumentsRaw };
+                }
             }
 
-            // 将 function_call 合并到上一个 assistant 消息中，或创建新的
             var toolUseBlock = new Dictionary<string, object?>
             {
                 ["type"] = "tool_use",
                 ["id"] = callId,
-                ["name"] = name,
+                ["name"] = anthropicName,
                 ["input"] = parsedInput
             };
 
-            // 查找最后一个 assistant 消息并追加
-            var lastAssistant = messages.LastOrDefault(m => m["role"]?.ToString() == "assistant");
-            if (lastAssistant != null && lastAssistant["content"] is List<object> existingBlocks)
+            // 只合并到紧邻的 assistant 消息（不能跨过 user 消息往回找）
+            var last = messages.Count > 0 ? messages[^1] : null;
+            if (last != null && last["role"]?.ToString() == "assistant")
             {
-                existingBlocks.Add(toolUseBlock);
+                if (last["content"] is List<object> existingBlocks)
+                {
+                    existingBlocks.Add(toolUseBlock);
+                }
+                else
+                {
+                    var blocks = new List<object>();
+                    if (last["content"] is string prevText && !string.IsNullOrEmpty(prevText))
+                    {
+                        blocks.Add(new Dictionary<string, object?> { ["type"] = "text", ["text"] = prevText });
+                    }
+                    blocks.Add(toolUseBlock);
+                    last["content"] = blocks;
+                }
             }
             else
             {
@@ -1093,38 +1156,112 @@ static List<Dictionary<string, object?>> ConvertResponsesInputToMessages(JsonEle
                 });
             }
         }
-        // 处理 function_call_output 类型 → 映射为 user 的 tool_result
-        else if (type == "function_call_output")
+        // 处理 *_output 类型 → user 的 tool_result
+        else if (type is "function_call_output" or "custom_tool_call_output" or "tool_search_output")
         {
             var callId = item.TryGetProperty("call_id", out var cidEl) ? cidEl.GetString() ?? "" : "";
-            
-            // output 可能是 string 或 object/array
+
             string output = "";
             if (item.TryGetProperty("output", out var outEl))
             {
-                output = outEl.ValueKind == JsonValueKind.String
-                    ? outEl.GetString() ?? ""
-                    : outEl.GetRawText();
+                output = ExtractResponsesToolOutputText(outEl);
             }
-
-            messages.Add(new Dictionary<string, object?>
+            else if (type == "tool_search_output" && item.TryGetProperty("tools", out var tsToolsEl))
             {
-                ["role"] = "user",
-                ["content"] = new List<object>
+                output = tsToolsEl.GetRawText();
+            }
+            if (string.IsNullOrEmpty(output)) output = "(no output)";
+
+            var resultBlock = new Dictionary<string, object?>
+            {
+                ["type"] = "tool_result",
+                ["tool_use_id"] = callId,
+                ["content"] = output
+            };
+
+            // 并行工具的多个结果合并到同一个 user 消息
+            var last = messages.Count > 0 ? messages[^1] : null;
+            if (last != null && last["role"]?.ToString() == "user" && last["content"] is List<object> lastBlocks &&
+                lastBlocks.Count > 0 && lastBlocks.All(b => b is Dictionary<string, object?> d && d.TryGetValue("type", out var t) && t?.ToString() == "tool_result"))
+            {
+                lastBlocks.Add(resultBlock);
+            }
+            else
+            {
+                messages.Add(new Dictionary<string, object?>
                 {
-                    new Dictionary<string, object?>
-                    {
-                        ["type"] = "tool_result",
-                        ["tool_use_id"] = callId,
-                        ["content"] = output
-                    }
-                }
-            });
+                    ["role"] = "user",
+                    ["content"] = new List<object> { resultBlock }
+                });
+            }
         }
     }
 
     // 验证并修复 tool_use 和 tool_result 的配对关系
     return SanitizeToolResultsInMessages(messages, logger);
+}
+
+/// <summary>
+/// 提取 Responses API 工具输出（string 或 content 数组）为文本
+/// </summary>
+static string ExtractResponsesToolOutputText(JsonElement outEl)
+{
+    if (outEl.ValueKind == JsonValueKind.String) return outEl.GetString() ?? "";
+    if (outEl.ValueKind == JsonValueKind.Array)
+    {
+        var sb = new StringBuilder();
+        foreach (var part in outEl.EnumerateArray())
+        {
+            if (part.ValueKind == JsonValueKind.String)
+            {
+                sb.AppendLine(part.GetString());
+            }
+            else if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String)
+            {
+                sb.AppendLine(tEl.GetString());
+            }
+            else if (part.ValueKind == JsonValueKind.Object && part.TryGetProperty("type", out var ptEl) && ptEl.GetString() is "input_image")
+            {
+                sb.AppendLine("[image omitted]");
+            }
+            else
+            {
+                sb.AppendLine(part.GetRawText());
+            }
+        }
+        return sb.ToString().TrimEnd();
+    }
+    if (outEl.ValueKind == JsonValueKind.Object && outEl.TryGetProperty("content", out var cEl))
+    {
+        return ExtractResponsesToolOutputText(cEl);
+    }
+    return outEl.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined ? "" : outEl.GetRawText();
+}
+
+/// <summary>
+/// 将 Responses API 的 (namespace, name) 映射为发给 Kiro 的 Anthropic 工具名
+/// </summary>
+static string ResolveAnthropicToolName(string name, string? ns, Dictionary<string, ResponsesToolMeta> toolLookup)
+{
+    if (!string.IsNullOrEmpty(ns))
+    {
+        if (toolLookup.TryGetValue($"{ns}.{name}", out var m1)) return m1.AnthropicName;
+        return SanitizeResponsesToolName($"{ns}__{name}");
+    }
+    if (toolLookup.TryGetValue(name, out var m2)) return m2.AnthropicName;
+    return SanitizeResponsesToolName(name);
+}
+
+static string SanitizeResponsesToolName(string name)
+{
+    var sb = new StringBuilder(name.Length);
+    foreach (var ch in name)
+    {
+        sb.Append(char.IsAsciiLetterOrDigit(ch) || ch == '_' || ch == '-' ? ch : '_');
+    }
+    var result = sb.ToString();
+    if (result.Length == 0) result = "tool";
+    return result.Length > 64 ? result[..64] : result;
 }
 
 /// <summary>
@@ -1223,43 +1360,222 @@ static List<Dictionary<string, object?>> SanitizeToolResultsInMessages(
 }
 
 /// <summary>
-/// 将 Responses API 的 tools 转换为 Anthropic 格式
+/// 收集 Responses API 的 tools（顶层 tools + input 中的 additional_tools）并转换为 Anthropic 格式。
+/// 支持 function / custom / namespace / tool_search，返回工具列表和反向映射表。
 /// </summary>
-static List<Dictionary<string, object?>>? ConvertResponsesToolsToAnthropic(JsonElement root)
+static (List<Dictionary<string, object?>>? Tools, Dictionary<string, ResponsesToolMeta> Lookup) BuildResponsesToolRegistry(
+    JsonElement root, Microsoft.Extensions.Logging.ILogger logger)
 {
-    if (!root.TryGetProperty("tools", out var toolsEl) || toolsEl.ValueKind != JsonValueKind.Array)
-    {
-        return null;
-    }
-
     var tools = new List<Dictionary<string, object?>>();
+    var lookup = new Dictionary<string, ResponsesToolMeta>(StringComparer.Ordinal);
+    var plainNameCount = new Dictionary<string, int>(StringComparer.Ordinal);
+    var plainNameMeta = new Dictionary<string, ResponsesToolMeta>(StringComparer.Ordinal);
 
-    foreach (var tool in toolsEl.EnumerateArray())
+    void AddTool(JsonElement tool, string? ns)
     {
         var toolType = tool.TryGetProperty("type", out var ttEl) ? ttEl.GetString() : null;
-        if (toolType != "function") continue; // 只支持 function 类型
+        if (toolType == "namespace")
+        {
+            var innerNs = tool.TryGetProperty("name", out var nnEl) ? nnEl.GetString() : null;
+            if (tool.TryGetProperty("tools", out var innerTools) && innerTools.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var inner in innerTools.EnumerateArray()) AddTool(inner, innerNs);
+            }
+            return;
+        }
 
-        var name = tool.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
-        var description = tool.TryGetProperty("description", out var tdEl) ? tdEl.GetString() ?? "" : "";
-        var parameters = tool.TryGetProperty("parameters", out var tpEl)
-            ? JsonSerializer.Deserialize<object>(tpEl.GetRawText())
-            : new { type = "object", properties = new { } };
+        string kind;
+        string originalName;
+        object? inputSchema;
+        var description = tool.TryGetProperty("description", out var tdEl) && tdEl.ValueKind == JsonValueKind.String ? tdEl.GetString() ?? "" : "";
+
+        if (toolType == "function")
+        {
+            kind = "function";
+            originalName = tool.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
+            inputSchema = tool.TryGetProperty("parameters", out var tpEl) && tpEl.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.Deserialize<object>(tpEl.GetRawText())
+                : new Dictionary<string, object?> { ["type"] = "object", ["properties"] = new Dictionary<string, object?>() };
+        }
+        else if (toolType == "custom")
+        {
+            kind = "custom";
+            originalName = tool.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
+            inputSchema = new Dictionary<string, object?>
+            {
+                ["type"] = "object",
+                ["properties"] = new Dictionary<string, object?>
+                {
+                    ["input"] = new Dictionary<string, object?>
+                    {
+                        ["type"] = "string",
+                        ["description"] = "Raw plain-text input for this tool (source code / patch text), NOT JSON-encoded."
+                    }
+                },
+                ["required"] = new[] { "input" }
+            };
+            var formatNote = "";
+            if (tool.TryGetProperty("format", out var fmtEl) && fmtEl.ValueKind == JsonValueKind.Object &&
+                fmtEl.TryGetProperty("type", out var fmtTypeEl) && fmtTypeEl.GetString() == "grammar" &&
+                fmtEl.TryGetProperty("definition", out var defEl) && defEl.ValueKind == JsonValueKind.String)
+            {
+                var syntax = fmtEl.TryGetProperty("syntax", out var synEl) ? synEl.GetString() : "grammar";
+                formatNote = $"\n\nThe \"input\" string must conform to this {syntax} grammar:\n{defEl.GetString()}";
+            }
+            description = (string.IsNullOrEmpty(description) ? $"Custom tool {originalName}" : description) +
+                formatNote +
+                "\n\n[Invocation note: put the raw text in the JSON \"input\" string field.]";
+        }
+        else if (toolType == "tool_search")
+        {
+            kind = "tool_search";
+            originalName = "tool_search";
+            if (string.IsNullOrEmpty(description)) description = "Search for additional deferred tools (e.g. MCP tools) by query.";
+            inputSchema = tool.TryGetProperty("parameters", out var tpEl) && tpEl.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.Deserialize<object>(tpEl.GetRawText())
+                : new Dictionary<string, object?>
+                {
+                    ["type"] = "object",
+                    ["properties"] = new Dictionary<string, object?> { ["query"] = new Dictionary<string, object?> { ["type"] = "string" } },
+                    ["required"] = new[] { "query" }
+                };
+        }
+        else
+        {
+            return; // web_search / local_shell / image_generation 等内置工具 Kiro 无法执行，跳过
+        }
+
+        if (string.IsNullOrEmpty(originalName)) return;
+
+        var anthropicName = SanitizeResponsesToolName(string.IsNullOrEmpty(ns) || kind == "tool_search" ? originalName : $"{ns}__{originalName}");
+        if (lookup.ContainsKey(anthropicName)) return; // 去重（顶层 tools 与 additional_tools 会重复）
+
+        var meta = new ResponsesToolMeta(anthropicName, originalName, kind == "tool_search" ? null : ns, kind);
+        lookup[anthropicName] = meta;
+        if (!string.IsNullOrEmpty(meta.Namespace))
+        {
+            lookup[$"{meta.Namespace}.{originalName}"] = meta;
+        }
+        plainNameCount[originalName] = plainNameCount.GetValueOrDefault(originalName) + 1;
+        plainNameMeta[originalName] = meta;
 
         tools.Add(new Dictionary<string, object?>
         {
-            ["name"] = name,
-            ["description"] = description,
-            ["input_schema"] = parameters
+            ["name"] = anthropicName,
+            ["description"] = string.IsNullOrEmpty(description) ? originalName : description,
+            ["input_schema"] = inputSchema
         });
     }
 
-    return tools.Count > 0 ? tools : null;
+    if (root.TryGetProperty("tools", out var toolsEl) && toolsEl.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var tool in toolsEl.EnumerateArray()) AddTool(tool, null);
+    }
+
+    if (root.TryGetProperty("input", out var inputEl) && inputEl.ValueKind == JsonValueKind.Array)
+    {
+        foreach (var item in inputEl.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object &&
+                item.TryGetProperty("type", out var tEl) && tEl.GetString() == "additional_tools" &&
+                item.TryGetProperty("tools", out var addTools) && addTools.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var tool in addTools.EnumerateArray()) AddTool(tool, null);
+            }
+        }
+    }
+
+    // 不带 namespace 的裸名仅在无歧义时登记，便于模型返回裸名时也能映射回去
+    foreach (var (plain, count) in plainNameCount)
+    {
+        if (count == 1 && !lookup.ContainsKey(plain)) lookup[plain] = plainNameMeta[plain];
+    }
+
+    if (tools.Count > 0)
+    {
+        logger.LogInformation("Responses API tools: {Count} 个 ({Names})", tools.Count,
+            string.Join(",", tools.Select(t => t["name"]?.ToString()).Take(40)));
+    }
+
+    return (tools.Count > 0 ? tools : null, lookup);
+}
+
+/// <summary>
+/// 从 Anthropic tool_use 的 input 中提取 custom 工具的原始文本
+/// </summary>
+static string ExtractCustomToolRawInput(JsonElement inputEl)
+{
+    if (inputEl.ValueKind == JsonValueKind.String) return inputEl.GetString() ?? "";
+    if (inputEl.ValueKind == JsonValueKind.Object)
+    {
+        foreach (var key in new[] { "input", "code", "patch", "raw", "source", "text" })
+        {
+            if (inputEl.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String) return v.GetString() ?? "";
+        }
+        var props = inputEl.EnumerateObject().ToList();
+        if (props.Count == 1 && props[0].Value.ValueKind == JsonValueKind.String) return props[0].Value.GetString() ?? "";
+    }
+    return inputEl.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? "" : inputEl.GetRawText();
+}
+
+/// <summary>
+/// 将 Anthropic tool_use 块映射为 Responses API 输出项（function_call / custom_tool_call / tool_search_call）
+/// </summary>
+static (string Kind, Dictionary<string, object?> Item, string Payload) BuildResponsesToolCallItem(
+    JsonElement block, Dictionary<string, ResponsesToolMeta> toolLookup)
+{
+    var toolId = block.TryGetProperty("id", out var tidEl) ? tidEl.GetString() ?? "" : "";
+    if (string.IsNullOrEmpty(toolId)) toolId = "call_" + Guid.NewGuid().ToString("N")[..24];
+    var toolName = block.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
+    var hasInput = block.TryGetProperty("input", out var tiEl);
+
+    ResponsesToolMeta? meta = null;
+    if (!toolLookup.TryGetValue(toolName, out meta))
+    {
+        // 模型可能返回 functions.exec / functions__exec 等变体
+        var alt = toolName.Replace("__", ".");
+        toolLookup.TryGetValue(alt, out meta);
+    }
+
+    var item = new Dictionary<string, object?> { ["id"] = toolId };
+    if (meta?.Kind == "custom")
+    {
+        var raw = hasInput ? ExtractCustomToolRawInput(tiEl) : "";
+        item["type"] = "custom_tool_call";
+        item["status"] = "completed";
+        item["call_id"] = toolId;
+        item["name"] = meta.OriginalName;
+        if (!string.IsNullOrEmpty(meta.Namespace)) item["namespace"] = meta.Namespace;
+        item["input"] = raw;
+        return ("custom", item, raw);
+    }
+    if (meta?.Kind == "tool_search")
+    {
+        var argsObj = hasInput && tiEl.ValueKind == JsonValueKind.Object
+            ? JsonSerializer.Deserialize<object>(tiEl.GetRawText())
+            : new Dictionary<string, object?>();
+        item["type"] = "tool_search_call";
+        item["status"] = "completed";
+        item["call_id"] = toolId;
+        item["execution"] = "client";
+        item["arguments"] = argsObj;
+        return ("tool_search", item, "");
+    }
+
+    var argsJson = hasInput && tiEl.ValueKind == JsonValueKind.Object ? tiEl.GetRawText() : "{}";
+    item["type"] = "function_call";
+    item["status"] = "completed";
+    item["call_id"] = toolId;
+    item["name"] = meta?.OriginalName ?? toolName;
+    if (!string.IsNullOrEmpty(meta?.Namespace)) item["namespace"] = meta!.Namespace;
+    item["arguments"] = argsJson;
+    return ("function", item, argsJson);
 }
 
 /// <summary>
 /// 将 Anthropic Messages 响应转换为 OpenAI Responses API 格式
 /// </summary>
-static string ConvertAnthropicToResponsesApi(string anthropicJson, string model, Microsoft.Extensions.Logging.ILogger logger)
+static string ConvertAnthropicToResponsesApi(string anthropicJson, string model, Dictionary<string, ResponsesToolMeta> toolLookup, Microsoft.Extensions.Logging.ILogger logger)
 {
     try
     {
@@ -1277,7 +1593,30 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
             {
                 var blockType = block.TryGetProperty("type", out var btEl) ? btEl.GetString() : null;
 
-                if (blockType == "text")
+                // 处理 Anthropic thinking 块 → OpenAI reasoning 输出
+                if (blockType == "thinking")
+                {
+                    var thinkingText = block.TryGetProperty("thinking", out var thinkEl) ? thinkEl.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(thinkingText))
+                    {
+                        output.Add(new Dictionary<string, object?>
+                        {
+                            ["id"] = "rs_" + Guid.NewGuid().ToString("N")[..24],
+                            ["type"] = "reasoning",
+                            ["status"] = "completed",
+                            ["summary"] = new List<object>
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["type"] = "summary_text",
+                                    ["text"] = thinkingText
+                                }
+                            }
+                        });
+                        logger.LogDebug("转换 Anthropic thinking 块到 OpenAI reasoning，长度: {Length}", thinkingText.Length);
+                    }
+                }
+                else if (blockType == "text")
                 {
                     var text = block.TryGetProperty("text", out var txtEl) ? txtEl.GetString() ?? "" : "";
                     output.Add(new Dictionary<string, object?>
@@ -1299,36 +1638,49 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
                 }
                 else if (blockType == "tool_use")
                 {
-                    var toolId = block.TryGetProperty("id", out var tidEl) ? tidEl.GetString() ?? "" : "";
-                    var toolName = block.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
-                    var toolInput = block.TryGetProperty("input", out var tiEl) ? tiEl.GetRawText() : "{}";
-
-                    output.Add(new Dictionary<string, object?>
-                    {
-                        ["id"] = toolId,
-                        ["type"] = "function_call",
-                        ["status"] = "completed",
-                        ["call_id"] = toolId,
-                        ["name"] = toolName,
-                        ["arguments"] = toolInput
-                    });
+                    var (_, toolItem, _) = BuildResponsesToolCallItem(block, toolLookup);
+                    output.Add(toolItem);
                 }
             }
         }
 
-        // 解析 usage
+        // 解析 usage（包括 thinking tokens）
         var inputTokens = 0;
         var outputTokens = 0;
+        var thinkingTokens = 0;
         if (root.TryGetProperty("usage", out var usageEl))
         {
             if (usageEl.TryGetProperty("input_tokens", out var itEl) && itEl.ValueKind == JsonValueKind.Number)
                 inputTokens = itEl.GetInt32();
             if (usageEl.TryGetProperty("output_tokens", out var otEl) && otEl.ValueKind == JsonValueKind.Number)
                 outputTokens = otEl.GetInt32();
+            // Anthropic 的 thinking tokens 在 output_tokens_details.thinking_tokens
+            if (usageEl.TryGetProperty("output_tokens_details", out var detailsEl) &&
+                detailsEl.TryGetProperty("thinking_tokens", out var thinkTokEl) &&
+                thinkTokEl.ValueKind == JsonValueKind.Number)
+            {
+                thinkingTokens = thinkTokEl.GetInt32();
+            }
         }
 
         var stopReason = root.TryGetProperty("stop_reason", out var srEl) ? srEl.GetString() : "end_turn";
-        var status = stopReason == "tool_use" ? "incomplete" : "completed";
+        // 注意：Responses API 中工具调用轮次同样是 completed；incomplete 会被 Codex 当作异常终止
+        var status = "completed";
+
+        // 构建 usage 对象，包含 reasoning_tokens（如果有）
+        var usageDict = new Dictionary<string, object?>
+        {
+            ["input_tokens"] = inputTokens,
+            ["output_tokens"] = outputTokens,
+            ["total_tokens"] = inputTokens + outputTokens
+        };
+        if (thinkingTokens > 0)
+        {
+            usageDict["output_tokens_details"] = new Dictionary<string, object?>
+            {
+                ["reasoning_tokens"] = thinkingTokens
+            };
+        }
 
         var response = new Dictionary<string, object?>
         {
@@ -1338,12 +1690,7 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
             ["status"] = status,
             ["model"] = model,
             ["output"] = output,
-            ["usage"] = new Dictionary<string, object?>
-            {
-                ["input_tokens"] = inputTokens,
-                ["output_tokens"] = outputTokens,
-                ["total_tokens"] = inputTokens + outputTokens
-            }
+            ["usage"] = usageDict
         };
 
         return JsonSerializer.Serialize(response);
@@ -1367,7 +1714,7 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
 /// <summary>
 /// 以 OpenAI Responses API SSE 流式格式输出响应
 /// </summary>
-static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJson, string model, Microsoft.Extensions.Logging.ILogger logger)
+static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJson, string model, Dictionary<string, ResponsesToolMeta> toolLookup, Microsoft.Extensions.Logging.ILogger logger)
 {
     ctx.Response.StatusCode = 200;
     ctx.Response.ContentType = "text/event-stream";
@@ -1385,12 +1732,17 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
         // 解析 usage
         var inputTokens = 0;
         var outputTokens = 0;
+        var thinkingTokens = 0;
+        var completedOutput = new List<object>();
         if (root.TryGetProperty("usage", out var usageEl))
         {
             if (usageEl.TryGetProperty("input_tokens", out var itEl) && itEl.ValueKind == JsonValueKind.Number)
                 inputTokens = itEl.GetInt32();
             if (usageEl.TryGetProperty("output_tokens", out var otEl) && otEl.ValueKind == JsonValueKind.Number)
                 outputTokens = otEl.GetInt32();
+            if (usageEl.TryGetProperty("output_tokens_details", out var detailsEl) && detailsEl.ValueKind == JsonValueKind.Object &&
+                detailsEl.TryGetProperty("thinking_tokens", out var thinkTokEl) && thinkTokEl.ValueKind == JsonValueKind.Number)
+                thinkingTokens = thinkTokEl.GetInt32();
         }
 
         var stopReason = root.TryGetProperty("stop_reason", out var srEl) ? srEl.GetString() : "end_turn";
@@ -1434,7 +1786,109 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
             {
                 var blockType = block.TryGetProperty("type", out var btEl) ? btEl.GetString() : null;
 
-                if (blockType == "text")
+                // 处理 thinking 块 → reasoning 输出项
+                if (blockType == "thinking")
+                {
+                    var thinkingText = block.TryGetProperty("thinking", out var thinkEl) ? thinkEl.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(thinkingText))
+                    {
+                        var reasoningId = "rs_" + Guid.NewGuid().ToString("N")[..24];
+
+                        // response.output_item.added (reasoning)
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.output_item.added",
+                            ["output_index"] = outputIndex,
+                            ["item"] = new Dictionary<string, object?>
+                            {
+                                ["id"] = reasoningId,
+                                ["type"] = "reasoning",
+                                ["status"] = "in_progress",
+                                ["summary"] = Array.Empty<object>()
+                            }
+                        });
+
+                        // response.reasoning_summary_part.added
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.reasoning_summary_part.added",
+                            ["item_id"] = reasoningId,
+                            ["output_index"] = outputIndex,
+                            ["summary_index"] = 0,
+                            ["part"] = new Dictionary<string, object?>
+                            {
+                                ["type"] = "summary_text",
+                                ["text"] = ""
+                            }
+                        });
+
+                        // response.reasoning_summary_text.delta — 分块输出
+                        var chunkSize = 80;
+                        for (var i = 0; i < thinkingText.Length; i += chunkSize)
+                        {
+                            var chunk = thinkingText.Substring(i, Math.Min(chunkSize, thinkingText.Length - i));
+                            await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                            {
+                                ["type"] = "response.reasoning_summary_text.delta",
+                                ["item_id"] = reasoningId,
+                                ["output_index"] = outputIndex,
+                                ["summary_index"] = 0,
+                                ["delta"] = chunk
+                            });
+                        }
+
+                        // response.reasoning_summary_text.done
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.reasoning_summary_text.done",
+                            ["item_id"] = reasoningId,
+                            ["output_index"] = outputIndex,
+                            ["summary_index"] = 0,
+                            ["text"] = thinkingText
+                        });
+
+                        // response.reasoning_summary_part.done
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.reasoning_summary_part.done",
+                            ["item_id"] = reasoningId,
+                            ["output_index"] = outputIndex,
+                            ["summary_index"] = 0,
+                            ["part"] = new Dictionary<string, object?>
+                            {
+                                ["type"] = "summary_text",
+                                ["text"] = thinkingText
+                            }
+                        });
+
+                        // response.output_item.done (reasoning)
+                        var reasoningDoneItem = new Dictionary<string, object?>
+                        {
+                            ["id"] = reasoningId,
+                            ["type"] = "reasoning",
+                            ["status"] = "completed",
+                            ["summary"] = new List<object>
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["type"] = "summary_text",
+                                    ["text"] = thinkingText
+                                }
+                            }
+                        };
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.output_item.done",
+                            ["output_index"] = outputIndex,
+                            ["item"] = reasoningDoneItem
+                        });
+                        completedOutput.Add(reasoningDoneItem);
+
+                        outputIndex++;
+                        logger.LogDebug("流式输出 thinking 块，长度: {Length}", thinkingText.Length);
+                    }
+                }
+                else if (blockType == "text")
                 {
                     var text = block.TryGetProperty("text", out var txtEl) ? txtEl.GetString() ?? "" : "";
                     var itemId = "msg_" + Guid.NewGuid().ToString("N")[..24];
@@ -1510,93 +1964,111 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
                     });
 
                     // response.output_item.done
+                    var messageDoneItem = new Dictionary<string, object?>
+                    {
+                        ["id"] = itemId,
+                        ["type"] = "message",
+                        ["status"] = "completed",
+                        ["role"] = "assistant",
+                        ["content"] = new List<object>
+                        {
+                            new Dictionary<string, object?>
+                            {
+                                ["type"] = "output_text",
+                                ["text"] = text,
+                                ["annotations"] = Array.Empty<object>()
+                            }
+                        }
+                    };
                     await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
                     {
                         ["type"] = "response.output_item.done",
                         ["output_index"] = outputIndex,
-                        ["item"] = new Dictionary<string, object?>
-                        {
-                            ["id"] = itemId,
-                            ["type"] = "message",
-                            ["status"] = "completed",
-                            ["role"] = "assistant",
-                            ["content"] = new List<object>
-                            {
-                                new Dictionary<string, object?>
-                                {
-                                    ["type"] = "output_text",
-                                    ["text"] = text,
-                                    ["annotations"] = Array.Empty<object>()
-                                }
-                            }
-                        }
+                        ["item"] = messageDoneItem
                     });
+                    completedOutput.Add(messageDoneItem);
 
                     outputIndex++;
                 }
                 else if (blockType == "tool_use")
                 {
-                    var toolId = block.TryGetProperty("id", out var tidEl) ? tidEl.GetString() ?? "" : "";
-                    var toolName = block.TryGetProperty("name", out var tnEl) ? tnEl.GetString() ?? "" : "";
-                    var toolInput = block.TryGetProperty("input", out var tiEl) ? tiEl.GetRawText() : "{}";
+                    var (kind, doneItem, payloadText) = BuildResponsesToolCallItem(block, toolLookup);
+                    var toolItemId = doneItem["id"]?.ToString() ?? "";
 
-                    // response.output_item.added
+                    // response.output_item.added（in_progress，参数为空）
+                    var addedItem = new Dictionary<string, object?>(doneItem) { ["status"] = "in_progress" };
+                    if (kind == "custom") addedItem["input"] = "";
+                    else if (kind == "function") addedItem["arguments"] = "";
                     await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
                     {
                         ["type"] = "response.output_item.added",
                         ["output_index"] = outputIndex,
-                        ["item"] = new Dictionary<string, object?>
+                        ["item"] = addedItem
+                    });
+
+                    if (kind == "custom")
+                    {
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
                         {
-                            ["id"] = toolId,
-                            ["type"] = "function_call",
-                            ["status"] = "in_progress",
-                            ["call_id"] = toolId,
-                            ["name"] = toolName,
-                            ["arguments"] = ""
-                        }
-                    });
-
-                    // response.function_call_arguments.delta
-                    await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                            ["type"] = "response.custom_tool_call_input.delta",
+                            ["item_id"] = toolItemId,
+                            ["output_index"] = outputIndex,
+                            ["delta"] = payloadText
+                        });
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.custom_tool_call_input.done",
+                            ["item_id"] = toolItemId,
+                            ["output_index"] = outputIndex,
+                            ["input"] = payloadText
+                        });
+                    }
+                    else if (kind == "function")
                     {
-                        ["type"] = "response.function_call_arguments.delta",
-                        ["item_id"] = toolId,
-                        ["output_index"] = outputIndex,
-                        ["delta"] = toolInput
-                    });
-
-                    // response.function_call_arguments.done
-                    await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
-                    {
-                        ["type"] = "response.function_call_arguments.done",
-                        ["item_id"] = toolId,
-                        ["output_index"] = outputIndex,
-                        ["arguments"] = toolInput
-                    });
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.function_call_arguments.delta",
+                            ["item_id"] = toolItemId,
+                            ["output_index"] = outputIndex,
+                            ["delta"] = payloadText
+                        });
+                        await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
+                        {
+                            ["type"] = "response.function_call_arguments.done",
+                            ["item_id"] = toolItemId,
+                            ["output_index"] = outputIndex,
+                            ["arguments"] = payloadText
+                        });
+                    }
 
                     // response.output_item.done
                     await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
                     {
                         ["type"] = "response.output_item.done",
                         ["output_index"] = outputIndex,
-                        ["item"] = new Dictionary<string, object?>
-                        {
-                            ["id"] = toolId,
-                            ["type"] = "function_call",
-                            ["status"] = "completed",
-                            ["call_id"] = toolId,
-                            ["name"] = toolName,
-                            ["arguments"] = toolInput
-                        }
+                        ["item"] = doneItem
                     });
+                    completedOutput.Add(doneItem);
+                    logger.LogInformation("Responses API 输出工具调用: kind={Kind}, name={Name}, ns={Ns}", kind,
+                        doneItem.GetValueOrDefault("name"), doneItem.GetValueOrDefault("namespace"));
 
                     outputIndex++;
                 }
             }
         }
 
-        // 4. response.completed
-        var finalStatus = stopReason == "tool_use" ? "incomplete" : "completed";
+        // 4. response.completed（工具调用轮次也必须是 completed，否则 Codex 会终止本轮）
+        var finalStatus = "completed";
+        var finalUsage = new Dictionary<string, object?>
+        {
+            ["input_tokens"] = inputTokens,
+            ["output_tokens"] = outputTokens,
+            ["total_tokens"] = inputTokens + outputTokens
+        };
+        if (thinkingTokens > 0)
+        {
+            finalUsage["output_tokens_details"] = new Dictionary<string, object?> { ["reasoning_tokens"] = thinkingTokens };
+        }
         await WriteResponsesSseEvent(ctx, new Dictionary<string, object?>
         {
             ["type"] = "response.completed",
@@ -1607,12 +2079,8 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
                 ["created_at"] = created,
                 ["status"] = finalStatus,
                 ["model"] = model,
-                ["usage"] = new Dictionary<string, object?>
-                {
-                    ["input_tokens"] = inputTokens,
-                    ["output_tokens"] = outputTokens,
-                    ["total_tokens"] = inputTokens + outputTokens
-                }
+                ["output"] = completedOutput,
+                ["usage"] = finalUsage
             }
         });
 
@@ -1647,6 +2115,10 @@ async Task HandleClaudeMessagesAsync(HttpContext ctx)
 
     logger.LogInformation("收到代理请求, 大小: {Size} bytes, 后端: {Backend}", requestBody.Length, backend);
     
+    // 打印请求的前 500 字符用于调试
+    var previewLength = Math.Min(500, requestBody.Length);
+    logger.LogDebug("请求预览: {Preview}", requestBody[..previewLength]);
+    
     // 检测请求中是否包含图片
     var hasImage = requestBody.Contains("\"type\":\"image\"") || requestBody.Contains("\"type\": \"image\"");
     var hasBase64 = requestBody.Contains("\"type\":\"base64\"") || requestBody.Contains("\"type\": \"base64\"");
@@ -1674,26 +2146,108 @@ async Task HandleClaudeMessagesAsync(HttpContext ctx)
     var wantsStream = requestModel.Stream;
 
     // 构造非流式请求体（强制 stream=false 发给后端）
+    // 同时检查是否需要添加 thinking 参数
     var backendRequestBody = requestBody;
-    if (wantsStream)
+    var needsThinkingInjection = false;
+    
+    try
     {
-        try
+        using var doc = JsonDocument.Parse(requestBody);
+        var root = doc.RootElement;
+        var dict = new Dictionary<string, object?>();
+        
+        // 检查请求中是否已有 thinking 参数
+        var hasThinking = root.TryGetProperty("thinking", out _);
+        
+        // 检查是否有 metadata.reasoning_effort（某些客户端会这样传）
+        string? reasoningEffort = null;
+        if (root.TryGetProperty("metadata", out var metadataEl) && metadataEl.ValueKind == JsonValueKind.Object)
         {
-            using var doc = JsonDocument.Parse(requestBody);
-            var dict = new Dictionary<string, object?>();
-            foreach (var prop in doc.RootElement.EnumerateObject())
+            if (metadataEl.TryGetProperty("reasoning_effort", out var effortEl) && effortEl.ValueKind == JsonValueKind.String)
             {
-                if (prop.Name == "stream")
-                    dict[prop.Name] = false;
-                else
-                    dict[prop.Name] = JsonSerializer.Deserialize<object>(prop.Value.GetRawText());
+                reasoningEffort = effortEl.GetString();
             }
+        }
+        
+        // 获取模型名称
+        var model = root.TryGetProperty("model", out var modelEl) ? modelEl.GetString() ?? "" : "";
+        
+        foreach (var prop in root.EnumerateObject())
+        {
+            if (prop.Name == "stream")
+                dict[prop.Name] = false;
+            else if (prop.Name == "metadata" && reasoningEffort != null)
+                continue; // 跳过 metadata，稍后处理
+            else
+                dict[prop.Name] = JsonSerializer.Deserialize<object>(prop.Value.GetRawText());
+        }
+        
+        // 如果请求没有 thinking 但有 reasoning_effort，注入 thinking 参数
+        if (!hasThinking && !string.IsNullOrEmpty(reasoningEffort) && reasoningEffort is not "none" and not "minimal")
+        {
+            needsThinkingInjection = true;
+            
+            // 判断模型是否支持 adaptive thinking (Claude 4.6+)
+            var modelLower = model.ToLowerInvariant();
+            var supportsAdaptive = modelLower.Contains("4-6") || modelLower.Contains("4.6") ||
+                                   modelLower.Contains("4-7") || modelLower.Contains("4.7") ||
+                                   modelLower.Contains("5-") || modelLower.Contains("5.") ||
+                                   modelLower.Contains("mythos");
+
+            if (supportsAdaptive)
+            {
+                dict["thinking"] = new Dictionary<string, object?> { ["type"] = "adaptive" };
+                var anthropicEffort = reasoningEffort switch
+                {
+                    "low" => "low",
+                    "medium" => "medium",
+                    "high" => "high",
+                    "xhigh" => "high",
+                    "max" => "high",
+                    _ => "medium"
+                };
+                dict["output_config"] = new Dictionary<string, object?> { ["effort"] = anthropicEffort };
+                logger.LogInformation("Claude Messages API: 注入 adaptive thinking, effort={Effort}", anthropicEffort);
+            }
+            else
+            {
+                var budgetTokens = reasoningEffort switch
+                {
+                    "low" => 4000,
+                    "medium" => 10000,
+                    "high" => 16000,
+                    "xhigh" => 24000,
+                    "max" => 32000,
+                    _ => 10000
+                };
+                
+                // 确保 max_tokens > budget_tokens
+                var maxTokens = root.TryGetProperty("max_tokens", out var maxTokEl) && maxTokEl.ValueKind == JsonValueKind.Number
+                    ? maxTokEl.GetInt32()
+                    : 16384;
+                if (budgetTokens >= maxTokens)
+                {
+                    dict["max_tokens"] = budgetTokens + 8192;
+                }
+                
+                dict["thinking"] = new Dictionary<string, object?>
+                {
+                    ["type"] = "enabled",
+                    ["budget_tokens"] = budgetTokens
+                };
+                logger.LogInformation("Claude Messages API: 注入 extended thinking, budget_tokens={Budget}", budgetTokens);
+            }
+        }
+        
+        if (wantsStream || needsThinkingInjection)
+        {
             backendRequestBody = JsonSerializer.Serialize(dict);
         }
-        catch
-        {
-            // 解析失败就用原始请求体
-        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogWarning(ex, "解析请求体失败，使用原始请求");
+        // 解析失败就用原始请求体
     }
 
     var cacheScope = $"{backend}|{upstreamBaseUrl}|{kiroNodeCommand}|{kiroEndpoint}|{kiroAgentMode}";
@@ -1728,7 +2282,8 @@ async Task HandleClaudeMessagesAsync(HttpContext ctx)
             kiroContentCollectionEnabled,
             kiroAgentMode,
             logger,
-            ctx.RequestAborted)
+            ctx.RequestAborted,
+            defaultModel)
         : await ForwardToAnthropicAsync(
             ctx,
             backendRequestBody,
@@ -1811,7 +2366,44 @@ static async Task WriteStreamingResponse(HttpContext ctx, string jsonBody, Micro
             {
                 var blockType = block.TryGetProperty("type", out var btEl) ? btEl.GetString() : "text";
 
-                if (blockType == "text")
+                if (blockType == "thinking")
+                {
+                    var thinkingText = block.TryGetProperty("thinking", out var thEl) ? thEl.GetString() ?? "" : "";
+                    var signature = block.TryGetProperty("signature", out var sigEl) ? sigEl.GetString() : null;
+
+                    await WriteSseEvent(ctx, "content_block_start", JsonSerializer.Serialize(new
+                    {
+                        type = "content_block_start",
+                        index,
+                        content_block = new { type = "thinking", thinking = "" }
+                    }));
+                    var thChunk = 80;
+                    for (var i = 0; i < thinkingText.Length; i += thChunk)
+                    {
+                        var chunk = thinkingText.Substring(i, Math.Min(thChunk, thinkingText.Length - i));
+                        await WriteSseEvent(ctx, "content_block_delta", JsonSerializer.Serialize(new
+                        {
+                            type = "content_block_delta",
+                            index,
+                            delta = new { type = "thinking_delta", thinking = chunk }
+                        }));
+                    }
+                    if (!string.IsNullOrEmpty(signature))
+                    {
+                        await WriteSseEvent(ctx, "content_block_delta", JsonSerializer.Serialize(new
+                        {
+                            type = "content_block_delta",
+                            index,
+                            delta = new { type = "signature_delta", signature }
+                        }));
+                    }
+                    await WriteSseEvent(ctx, "content_block_stop", JsonSerializer.Serialize(new
+                    {
+                        type = "content_block_stop",
+                        index
+                    }));
+                }
+                else if (blockType == "text")
                 {
                     var text = block.TryGetProperty("text", out var txtEl) ? txtEl.GetString() ?? "" : "";
 
@@ -2007,7 +2599,8 @@ static async Task<ProxyResult> ForwardToKiroApiAsync(
     bool contentCollectionEnabled,
     string agentMode,
     Microsoft.Extensions.Logging.ILogger logger,
-    CancellationToken cancellationToken)
+    CancellationToken cancellationToken,
+    string? defaultModelId = null)
 {
     if (!File.Exists(helperPath))
     {
@@ -2054,7 +2647,8 @@ static async Task<ProxyResult> ForwardToKiroApiAsync(
                 tokenFilePath,
                 registrationCacheDirectory,
                 contentCollectionEnabled,
-                agentMode
+                agentMode,
+                defaultModel = defaultModelId
             }
         });
 
@@ -2134,7 +2728,8 @@ static async Task<ProxyResult?> ForwardToKiroModelsAsync(
     bool contentCollectionEnabled,
     string agentMode,
     Microsoft.Extensions.Logging.ILogger logger,
-    CancellationToken cancellationToken)
+    CancellationToken cancellationToken,
+    string? defaultModelId = null)
 {
     if (!File.Exists(helperPath))
     {
@@ -3038,3 +3633,6 @@ record ProxyResult(int StatusCode, string Body)
 }
 
 record TokenRefreshResult(bool Success, string? ExpiresAt, string? Error);
+
+/// <summary>Responses API 工具元数据：Kiro 侧工具名 ↔ Codex 原始 (namespace, name, kind)</summary>
+record ResponsesToolMeta(string AnthropicName, string OriginalName, string? Namespace, string Kind);

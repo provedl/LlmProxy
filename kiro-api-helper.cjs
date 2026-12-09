@@ -210,6 +210,33 @@ function toolHistoryAsText(content) {
     .filter(Boolean);
 }
 
+function extractThinkingBlock(content) {
+  if (!Array.isArray(content)) {
+    return null;
+  }
+
+  const part = content.find(
+    (item) =>
+      item &&
+      item.type === "thinking" &&
+      typeof item.thinking === "string" &&
+      item.thinking.length > 0 &&
+      typeof item.signature === "string" &&
+      item.signature.length > 0
+  );
+
+  if (!part) {
+    return null;
+  }
+
+  return {
+    reasoningText: {
+      text: part.thinking,
+      signature: part.signature
+    }
+  };
+}
+
 function convertClaudeMessageToKiroMessage(message, options = {}) {
   const textParts = extractTextParts(message.content);
   const text = [
@@ -219,11 +246,13 @@ function convertClaudeMessageToKiroMessage(message, options = {}) {
   const images = extractImages(message.content);
   const toolUses = options.preserveToolBlocks === false ? [] : extractToolUses(message.content);
   const toolResults = options.preserveToolBlocks === false ? [] : extractToolResults(message.content);
+  const reasoningContent = extractThinkingBlock(message.content);
 
   if (message.role === "assistant") {
     return {
       assistantResponseMessage: {
         content: text,
+        ...(reasoningContent ? { reasoningContent } : {}),
         ...(toolUses.length > 0 ? { toolUses } : {})
       }
     };
@@ -233,6 +262,7 @@ function convertClaudeMessageToKiroMessage(message, options = {}) {
     userInputMessage: {
       content: text,
       origin: "AI_EDITOR",
+      ...(options.modelId ? { modelId: options.modelId } : {}),
       ...(images.length > 0 ? { images } : {}),
       ...(toolResults.length > 0
         ? {
@@ -245,35 +275,174 @@ function convertClaudeMessageToKiroMessage(message, options = {}) {
   };
 }
 
+const MAX_KIRO_TOOL_DESCRIPTION_CHARS = 9000;
+
 function convertClaudeTools(tools) {
   if (!Array.isArray(tools) || tools.length === 0) {
-    return undefined;
+    return { kiroTools: undefined, overflowDocs: [] };
   }
 
+  const overflowDocs = [];
   const converted = tools
     .map((tool) => {
       if (!tool?.name) {
         return null;
       }
 
+      const rawDesc = typeof tool.description === "string" && tool.description.trim().length > 0
+        ? tool.description
+        : tool.name;
+
+      let shortDesc = rawDesc;
+      if (rawDesc.length > MAX_KIRO_TOOL_DESCRIPTION_CHARS) {
+        shortDesc =
+          rawDesc.slice(0, MAX_KIRO_TOOL_DESCRIPTION_CHARS) +
+          `\n\n[Full tool documentation continued in System Instructions under "Extended Tool Documentation: ${tool.name}"]`;
+        overflowDocs.push(
+          `[Extended Tool Documentation: ${tool.name}]\n${rawDesc.slice(MAX_KIRO_TOOL_DESCRIPTION_CHARS)}`
+        );
+      }
+
       return {
         toolSpecification: {
           name: tool.name,
-          description: tool.description || "",
+          description: shortDesc,
           inputSchema: {
-            json: tool.input_schema || {}
+            json: tool.input_schema || { type: "object", properties: {} }
           }
         }
       };
     })
     .filter(Boolean);
 
-  return converted.length > 0 ? converted : undefined;
+  return {
+    kiroTools: converted.length > 0 ? converted : undefined,
+    overflowDocs
+  };
 }
 
-function normalizeClaudeRequest(request) {
-  const messages = Array.isArray(request.messages) ? [...request.messages] : [];
-  const systemText = typeof request.system === "string"
+const KNOWN_KIRO_MODELS = new Set([
+  "auto",
+  "claude-sonnet-4.6",
+  "claude-opus-4.5",
+  "claude-sonnet-4.5",
+  "claude-haiku-4.5",
+  "deepseek-3.2",
+  "minimax-m2.5",
+  "minimax-m2.1",
+  "glm-5",
+  "qwen3-coder-next"
+]);
+
+function requestWantsThinking(request) {
+  if (!request || typeof request !== "object") {
+    return false;
+  }
+  if (request.thinking && typeof request.thinking === "object") {
+    return request.thinking.type !== "disabled";
+  }
+  if (request.output_config && typeof request.output_config.effort === "string") {
+    return request.output_config.effort !== "none";
+  }
+  if (typeof request.reasoning_effort === "string") {
+    return request.reasoning_effort !== "none";
+  }
+  return false;
+}
+
+function resolveKiroModelId(requestedModel, defaultModel, wantsThinking) {
+  const fallback = KNOWN_KIRO_MODELS.has(String(defaultModel || "").trim().toLowerCase())
+    ? String(defaultModel).trim().toLowerCase()
+    : "claude-sonnet-4.6";
+
+  const m = String(requestedModel || "").trim().toLowerCase();
+  if (!m) {
+    return wantsThinking && fallback === "auto" ? "claude-sonnet-4.6" : fallback;
+  }
+
+  if (KNOWN_KIRO_MODELS.has(m)) {
+    if (m === "auto" && wantsThinking) {
+      return "claude-sonnet-4.6";
+    }
+    return m;
+  }
+
+  if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6") || m.includes("sonnet-5") || m === "claude-sonnet-4") {
+    return "claude-sonnet-4.6";
+  }
+  if (m.includes("sonnet-4-5") || m.includes("sonnet-4.5")) {
+    return wantsThinking ? "claude-sonnet-4.6" : "claude-sonnet-4.5";
+  }
+  if (m.includes("haiku")) {
+    return wantsThinking ? "claude-sonnet-4.6" : "claude-haiku-4.5";
+  }
+  if (m.includes("opus-4-5") || m.includes("opus-4.5")) {
+    return wantsThinking ? "claude-sonnet-4.6" : "claude-opus-4.5";
+  }
+  if (m.includes("opus")) {
+    return wantsThinking ? "claude-sonnet-4.6" : "claude-opus-4.5";
+  }
+
+  // OpenAI / Codex model aliases (e.g. gpt-6.2-sol, gpt-5, o3, codex-*) -> claude-sonnet-4.6
+  if (wantsThinking) {
+    return "claude-sonnet-4.6";
+  }
+  return fallback;
+}
+
+function mapEffortForKiro(rawEffort, budgetTokens) {
+  const normalized = String(rawEffort || "").trim().toLowerCase();
+  if (normalized === "minimal" || normalized === "low") return "low";
+  if (normalized === "medium") return "medium";
+  if (normalized === "high") return "high";
+  if (normalized === "xhigh" || normalized === "max" || normalized === "ultra") return "max";
+
+  if (typeof budgetTokens === "number" && budgetTokens > 0) {
+    if (budgetTokens <= 4096) return "low";
+    if (budgetTokens <= 12000) return "medium";
+    if (budgetTokens <= 20000) return "high";
+    return "max";
+  }
+
+  return "high";
+}
+
+function buildAdditionalModelRequestFields(request, resolvedModelId) {
+  // Currently Kiro's ListAvailableModels exposes additionalModelRequestFieldsSchema on claude-sonnet-4.6
+  if (resolvedModelId !== "claude-sonnet-4.6") {
+    return undefined;
+  }
+
+  if (!requestWantsThinking(request)) {
+    return undefined;
+  }
+
+  const rawEffort = request.output_config?.effort || request.reasoning_effort;
+  const budgetTokens = request.thinking?.budget_tokens;
+  const effort = mapEffortForKiro(rawEffort, budgetTokens);
+
+  const fields = {
+    thinking: {
+      type: "adaptive",
+      display: "summarized"
+    },
+    output_config: {
+      effort
+    }
+  };
+
+  if (typeof request.max_tokens === "number" && request.max_tokens >= 1024) {
+    fields.max_tokens = Math.min(Math.floor(request.max_tokens), 64000);
+  }
+
+  return fields;
+}
+
+function normalizeClaudeRequest(request, extraSystemDocs = []) {
+  const messages = Array.isArray(request.messages)
+    ? request.messages.map((m) => ({ ...m }))
+    : [];
+  const baseSystemText = typeof request.system === "string"
     ? request.system
     : Array.isArray(request.system)
       ? request.system
@@ -281,6 +450,8 @@ function normalizeClaudeRequest(request) {
           .map((part) => part.text)
           .join("\n\n")
       : "";
+
+  const systemText = [baseSystemText, ...extraSystemDocs].filter(Boolean).join("\n\n");
 
   if (systemText) {
     const firstUserIndex = messages.findIndex((message) => message.role === "user");
@@ -308,12 +479,13 @@ function normalizeClaudeRequest(request) {
   };
 }
 
-function buildConversationState(request) {
-  const normalized = normalizeClaudeRequest(request);
-  const tools = convertClaudeTools(normalized.tools);
+function buildConversationState(request, resolvedModelId) {
+  const { kiroTools: tools, overflowDocs } = convertClaudeTools(request.tools);
+  const normalized = normalizeClaudeRequest(request, overflowDocs);
   const kiroMessages = normalized.messages.map((message) =>
     convertClaudeMessageToKiroMessage(message, {
-      preserveToolBlocks: Boolean(tools)
+      preserveToolBlocks: Boolean(tools),
+      modelId: resolvedModelId
     })
   );
 
@@ -321,10 +493,17 @@ function buildConversationState(request) {
     throw new Error("No messages provided");
   }
 
-  const currentMessage = kiroMessages[kiroMessages.length - 1];
-  if (!currentMessage.userInputMessage) {
-    throw new Error("Latest message must be a user message");
+  if (!kiroMessages[kiroMessages.length - 1].userInputMessage) {
+    kiroMessages.push({
+      userInputMessage: {
+        content: "Continue.",
+        origin: "AI_EDITOR",
+        ...(resolvedModelId ? { modelId: resolvedModelId } : {})
+      }
+    });
   }
+
+  const currentMessage = kiroMessages[kiroMessages.length - 1];
 
   if (tools) {
     currentMessage.userInputMessage.userInputMessageContext = {
@@ -531,7 +710,7 @@ function extractXmlToolCalls(text) {
   return { cleanedText, extractedTools };
 }
 
-function buildClaudeResponse(request, fullText, toolUses) {
+function buildClaudeResponse(request, fullText, toolUses, reasoningInfo = null, actualUsage = null) {
   // Extract any XML-formatted tool calls from the text
   const { cleanedText, extractedTools } = extractXmlToolCalls(fullText);
 
@@ -539,6 +718,17 @@ function buildClaudeResponse(request, fullText, toolUses) {
   const allToolUses = [...toolUses, ...extractedTools];
 
   const content = [];
+  if (reasoningInfo?.text) {
+    const thinkingBlock = {
+      type: "thinking",
+      thinking: reasoningInfo.text
+    };
+    if (reasoningInfo.signature) {
+      thinkingBlock.signature = reasoningInfo.signature;
+    }
+    content.push(thinkingBlock);
+  }
+
   if (cleanedText) {
     content.push({
       type: "text",
@@ -564,9 +754,37 @@ function buildClaudeResponse(request, fullText, toolUses) {
     });
   }
 
+  if (content.length === 0) {
+    content.push({
+      type: "text",
+      text: ""
+    });
+  }
+
   let outputText = cleanedText || "";
   for (const tu of allToolUses) {
     outputText += JSON.stringify(tu.input || {});
+  }
+
+  const thinkingTokens = reasoningInfo?.text ? estimateTokens(reasoningInfo.text) : 0;
+  const estimatedInput = estimateInputTokens(request);
+  const estimatedOutput = estimateTokens(outputText) + thinkingTokens;
+
+  const actualInputTokens = actualUsage
+    ? (actualUsage.uncachedInputTokens || 0) +
+      (actualUsage.cacheReadInputTokens || 0) +
+      (actualUsage.cacheWriteInputTokens || 0)
+    : 0;
+  const actualOutputTokens = actualUsage?.outputTokens || 0;
+
+  const usage = {
+    input_tokens: actualInputTokens > 0 ? actualInputTokens : estimatedInput,
+    output_tokens: actualOutputTokens > 0 ? actualOutputTokens : estimatedOutput
+  };
+  if (thinkingTokens > 0) {
+    usage.output_tokens_details = {
+      thinking_tokens: thinkingTokens
+    };
   }
 
   return {
@@ -577,14 +795,11 @@ function buildClaudeResponse(request, fullText, toolUses) {
     content,
     stop_reason: allToolUses.length > 0 ? "tool_use" : "end_turn",
     stop_sequence: null,
-    usage: {
-      input_tokens: estimateInputTokens(request),
-      output_tokens: estimateTokens(outputText)
-    }
+    usage
   };
 }
 
-function addHeaders(client, contentCollectionEnabled, agentMode, authMethod) {
+function addHeaders(client, contentCollectionEnabled, agentMode, authMethod, additionalModelRequestFields) {
   if (!contentCollectionEnabled) {
     client.middlewareStack.add(
       (next) => async (args) => {
@@ -594,7 +809,7 @@ function addHeaders(client, contentCollectionEnabled, agentMode, authMethod) {
         };
         return next(args);
       },
-      { step: "build" }
+      { step: "build", name: "optoutHeaderMiddleware" }
     );
   }
 
@@ -607,7 +822,7 @@ function addHeaders(client, contentCollectionEnabled, agentMode, authMethod) {
         };
         return next(args);
       },
-      { step: "build" }
+      { step: "build", name: "agentModeHeaderMiddleware" }
     );
   }
 
@@ -620,7 +835,33 @@ function addHeaders(client, contentCollectionEnabled, agentMode, authMethod) {
         };
         return next(args);
       },
-      { step: "build" }
+      { step: "build", name: "externalIdpHeaderMiddleware" }
+    );
+  }
+
+  if (additionalModelRequestFields && Object.keys(additionalModelRequestFields).length > 0) {
+    client.middlewareStack.add(
+      (next) => async (args) => {
+        if (args.request && typeof args.request.body === "string") {
+          try {
+            const parsed = JSON.parse(args.request.body);
+            parsed.additionalModelRequestFields = additionalModelRequestFields;
+            const updatedBody = JSON.stringify(parsed);
+            args.request.body = updatedBody;
+            if (args.request.headers) {
+              for (const key of Object.keys(args.request.headers)) {
+                if (key.toLowerCase() === "content-length") {
+                  args.request.headers[key] = String(Buffer.byteLength(updatedBody, "utf8"));
+                }
+              }
+            }
+          } catch {
+            // Keep original body if not JSON
+          }
+        }
+        return next(args);
+      },
+      { step: "build", name: "additionalModelRequestFieldsMiddleware" }
     );
   }
 }
@@ -796,22 +1037,28 @@ async function listAvailableModels(options) {
 }
 
 async function callKiroApi(request, options) {
-  const conversationState = buildConversationState(request);
+  const wantsThinking = requestWantsThinking(request);
+  const resolvedModelId = resolveKiroModelId(request.model, options.defaultModel, wantsThinking);
+  const additionalModelRequestFields = buildAdditionalModelRequestFields(request, resolvedModelId);
+  const conversationState = buildConversationState(request, resolvedModelId);
   const token = await refreshTokenIfNeeded(options.tokenFilePath, options.registrationCacheDirectory);
   const profileArn = await resolveProfileArn(token, options);
 
-  const client = new CodeWhispererStreaming({
-    region: options.region,
-    endpoint: options.endpoint,
-    token: { token: token.accessToken }
-  });
-
-  addHeaders(
-    client,
-    options.contentCollectionEnabled,
-    options.agentMode,
-    token.authMethod
-  );
+  const createClient = (accessToken, authMethod, extraFields) => {
+    const c = new CodeWhispererStreaming({
+      region: options.region,
+      endpoint: options.endpoint,
+      token: { token: accessToken }
+    });
+    addHeaders(
+      c,
+      options.contentCollectionEnabled,
+      options.agentMode,
+      authMethod,
+      extraFields
+    );
+    return c;
+  };
 
   const command = new GenerateAssistantResponseCommand({
     conversationState,
@@ -820,24 +1067,17 @@ async function callKiroApi(request, options) {
 
   let response;
   try {
+    const client = createClient(token.accessToken, token.authMethod, additionalModelRequestFields);
     response = await client.send(command);
   } catch (error) {
     if (error?.name === "AccessDeniedException" || error?.name === "UnauthorizedException") {
       const refreshedToken = await refreshTokenIfNeeded(options.tokenFilePath, options.registrationCacheDirectory);
-      const retryClient = new CodeWhispererStreaming({
-        region: options.region,
-        endpoint: options.endpoint,
-        token: { token: refreshedToken.accessToken }
-      });
-
-      addHeaders(
-        retryClient,
-        options.contentCollectionEnabled,
-        options.agentMode,
-        refreshedToken.authMethod
-      );
-
+      const retryClient = createClient(refreshedToken.accessToken, refreshedToken.authMethod, additionalModelRequestFields);
       response = await retryClient.send(command);
+    } else if (error?.name === "ValidationException" && additionalModelRequestFields) {
+      // Fallback without additionalModelRequestFields if model schema rejects thinking fields
+      const fallbackClient = createClient(token.accessToken, token.authMethod, undefined);
+      response = await fallbackClient.send(command);
     } else {
       throw error;
     }
@@ -849,9 +1089,21 @@ async function callKiroApi(request, options) {
   }
 
   let fullText = "";
+  let reasoningText = "";
+  let reasoningSignature = null;
+  let actualUsage = null;
   const toolUseMap = new Map();
 
   for await (const event of responseStream) {
+    if (event.reasoningContentEvent) {
+      if (typeof event.reasoningContentEvent.text === "string") {
+        reasoningText += event.reasoningContentEvent.text;
+      }
+      if (typeof event.reasoningContentEvent.signature === "string" && event.reasoningContentEvent.signature) {
+        reasoningSignature = event.reasoningContentEvent.signature;
+      }
+    }
+
     if (event.assistantResponseEvent?.content) {
       fullText += event.assistantResponseEvent.content;
     }
@@ -871,9 +1123,19 @@ async function callKiroApi(request, options) {
       existing.input = mergeToolInput(existing.input, event.toolUseEvent.input);
       toolUseMap.set(id, existing);
     }
+
+    if (event.metadataEvent?.tokenUsage) {
+      actualUsage = event.metadataEvent.tokenUsage;
+    }
   }
 
-  return buildClaudeResponse(request, fullText, [...toolUseMap.values()]);
+  return buildClaudeResponse(
+    request,
+    fullText,
+    [...toolUseMap.values()],
+    reasoningText ? { text: reasoningText, signature: reasoningSignature } : null,
+    actualUsage
+  );
 }
 
 async function main() {
@@ -888,7 +1150,8 @@ async function main() {
       tokenFilePath: payload.options.tokenFilePath,
       registrationCacheDirectory: payload.options.registrationCacheDirectory,
       contentCollectionEnabled: !!payload.options.contentCollectionEnabled,
-      agentMode: payload.options.agentMode || "vibe"
+      agentMode: payload.options.agentMode || "vibe",
+      defaultModel: payload.options.defaultModel || "claude-sonnet-4.6"
     };
 
     const response = action === "listModels"
