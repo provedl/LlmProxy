@@ -367,20 +367,19 @@ function resolveKiroModelId(requestedModel, defaultModel, wantsThinking) {
     return m;
   }
 
-  if (m.includes("sonnet-4-6") || m.includes("sonnet-4.6") || m.includes("sonnet-5") || m === "claude-sonnet-4") {
-    return "claude-sonnet-4.6";
-  }
-  if (m.includes("sonnet-4-5") || m.includes("sonnet-4.5")) {
-    return wantsThinking ? "claude-sonnet-4.6" : "claude-sonnet-4.5";
+  // Kiro 目录里没有的模型名（如 Claude 5 系列）：按档位就近映射到 Kiro 实际可用的模型。
+  // 不能因为请求带了 thinking 就把 Opus 降级成 Sonnet，档位必须保持一致。
+  if (m.includes("opus")) {
+    return "claude-opus-4.5";
   }
   if (m.includes("haiku")) {
-    return wantsThinking ? "claude-sonnet-4.6" : "claude-haiku-4.5";
+    return "claude-haiku-4.5";
   }
-  if (m.includes("opus-4-5") || m.includes("opus-4.5")) {
-    return wantsThinking ? "claude-sonnet-4.6" : "claude-opus-4.5";
+  if (m.includes("sonnet-4-5") || m.includes("sonnet-4.5")) {
+    return "claude-sonnet-4.5";
   }
-  if (m.includes("opus")) {
-    return wantsThinking ? "claude-sonnet-4.6" : "claude-opus-4.5";
+  if (m.includes("sonnet")) {
+    return "claude-sonnet-4.6";
   }
 
   // OpenAI / Codex model aliases (e.g. gpt-6.2-sol, gpt-5, o3, codex-*) -> claude-sonnet-4.6
@@ -710,7 +709,7 @@ function extractXmlToolCalls(text) {
   return { cleanedText, extractedTools };
 }
 
-function buildClaudeResponse(request, fullText, toolUses, reasoningInfo = null, actualUsage = null) {
+function buildClaudeResponse(request, fullText, toolUses, reasoningInfo = null, actualUsage = null, resolvedModel = null) {
   // Extract any XML-formatted tool calls from the text
   const { cleanedText, extractedTools } = extractXmlToolCalls(fullText);
 
@@ -791,7 +790,7 @@ function buildClaudeResponse(request, fullText, toolUses, reasoningInfo = null, 
     id: `msg_${crypto.randomUUID().replace(/-/g, "")}`,
     type: "message",
     role: "assistant",
-    model: request.model || "kiro",
+    model: resolvedModel || request.model || "kiro",
     content,
     stop_reason: allToolUses.length > 0 ? "tool_use" : "end_turn",
     stop_sequence: null,
@@ -1134,7 +1133,8 @@ async function callKiroApi(request, options) {
     fullText,
     [...toolUseMap.values()],
     reasoningText ? { text: reasoningText, signature: reasoningSignature } : null,
-    actualUsage
+    actualUsage,
+    resolvedModelId
   );
 }
 
@@ -1172,6 +1172,24 @@ async function main() {
       statusCode = 429;
     } else if (error?.name === "ValidationException") {
       statusCode = 400;
+    }
+
+    // Kiro 上下文超限（"Input is too long."）转成 Anthropic 错误信封：
+    // Claude Code 只认 error.message 为 "Input is too long." / "prompt is too long: N tokens > M maximum"
+    // 才会走自动压缩/裁剪恢复流程，否则只会原样显示 400 并反复重试。
+    if (statusCode === 400 && /input is too long/i.test(message)) {
+      writeJson({
+        statusCode: 400,
+        body: JSON.stringify({
+          type: "error",
+          error: {
+            type: "invalid_request_error",
+            message: "Input is too long."
+          }
+        })
+      });
+      process.exitCode = 1;
+      return;
     }
 
     writeJson(makeError(statusCode, "Kiro API request failed", message));

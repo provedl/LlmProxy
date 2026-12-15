@@ -1582,6 +1582,11 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
         using var doc = JsonDocument.Parse(anthropicJson);
         var root = doc.RootElement;
 
+        // 优先使用后端实际返回的模型名（Kiro 真实模型），而不是客户端请求的模型名
+        var responseModel = root.TryGetProperty("model", out var respModelEl) && respModelEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(respModelEl.GetString())
+            ? respModelEl.GetString()!
+            : model;
+
         var responseId = "resp_" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -1688,7 +1693,7 @@ static string ConvertAnthropicToResponsesApi(string anthropicJson, string model,
             ["object"] = "response",
             ["created_at"] = created,
             ["status"] = status,
-            ["model"] = model,
+            ["model"] = responseModel,
             ["output"] = output,
             ["usage"] = usageDict
         };
@@ -1726,6 +1731,11 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
         using var doc = JsonDocument.Parse(anthropicJson);
         var root = doc.RootElement;
 
+        // 优先使用后端实际返回的模型名（Kiro 真实模型），而不是客户端请求的模型名
+        var responseModel = root.TryGetProperty("model", out var respModelEl) && respModelEl.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(respModelEl.GetString())
+            ? respModelEl.GetString()!
+            : model;
+
         var responseId = "resp_" + Guid.NewGuid().ToString("N")[..24];
         var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -1757,7 +1767,7 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
                 ["object"] = "response",
                 ["created_at"] = created,
                 ["status"] = "in_progress",
-                ["model"] = model,
+                ["model"] = responseModel,
                 ["output"] = Array.Empty<object>()
             }
         };
@@ -1773,7 +1783,7 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
                 ["object"] = "response",
                 ["created_at"] = created,
                 ["status"] = "in_progress",
-                ["model"] = model,
+                ["model"] = responseModel,
                 ["output"] = Array.Empty<object>()
             }
         });
@@ -2078,7 +2088,7 @@ static async Task WriteResponsesApiStreaming(HttpContext ctx, string anthropicJs
                 ["object"] = "response",
                 ["created_at"] = created,
                 ["status"] = finalStatus,
-                ["model"] = model,
+                ["model"] = responseModel,
                 ["output"] = completedOutput,
                 ["usage"] = finalUsage
             }
@@ -2270,33 +2280,60 @@ async Task HandleClaudeMessagesAsync(HttpContext ctx)
         }
     }
 
-    ProxyResult result = backend.Equals("KiroApi", StringComparison.OrdinalIgnoreCase)
-        ? await ForwardToKiroApiAsync(
-            backendRequestBody,
-            kiroNodeCommand,
-            kiroHelperPath,
-            kiroRegion,
-            kiroEndpoint,
-            kiroTokenFilePath,
-            kiroRegistrationCacheDirectory,
-            kiroContentCollectionEnabled,
-            kiroAgentMode,
-            logger,
-            ctx.RequestAborted,
-            defaultModel)
-        : await ForwardToAnthropicAsync(
-            ctx,
-            backendRequestBody,
-            upstreamBaseUrl,
-            upstreamApiKey,
-            maxRetries,
-            clientFactory,
-            logger,
-            ctx.RequestAborted);
+    var effectiveRequestBody = backendRequestBody;
+    var currentKeep = keepRecentMessages;
+    ProxyResult result;
+
+    while (true)
+    {
+        result = backend.Equals("KiroApi", StringComparison.OrdinalIgnoreCase)
+            ? await ForwardToKiroApiAsync(
+                effectiveRequestBody,
+                kiroNodeCommand,
+                kiroHelperPath,
+                kiroRegion,
+                kiroEndpoint,
+                kiroTokenFilePath,
+                kiroRegistrationCacheDirectory,
+                kiroContentCollectionEnabled,
+                kiroAgentMode,
+                logger,
+                ctx.RequestAborted,
+                defaultModel)
+            : await ForwardToAnthropicAsync(
+                ctx,
+                effectiveRequestBody,
+                upstreamBaseUrl,
+                upstreamApiKey,
+                maxRetries,
+                clientFactory,
+                logger,
+                ctx.RequestAborted);
+
+        // Kiro 返回上下文超限（例如 opus-4.5 的 200k 上限）时，自动丢弃较早的历史消息后重试，
+        // 避免长会话直接报错中断；逐轮减少保留的最近消息数，直到成功或无法再裁剪为止
+        // （若裁剪到最少仍超限，则把原始错误返回给客户端，触发 Claude Code 自己的压缩流程）。
+        if (backend.Equals("KiroApi", StringComparison.OrdinalIgnoreCase)
+            && result.StatusCode == 400
+            && IsContextTooLongError(result.Body)
+            && currentKeep >= 2)
+        {
+            var trimmedBody = TruncateMessagesIfNeeded(effectiveRequestBody, 1, currentKeep, logger);
+            if (!string.Equals(trimmedBody, effectiveRequestBody, StringComparison.Ordinal))
+            {
+                logger.LogWarning("Kiro 输入超长，自动裁剪历史消息后重试（保留前2条 + 最近 {Keep} 条）", currentKeep);
+                effectiveRequestBody = trimmedBody;
+                currentKeep = currentKeep <= 2 ? 1 : Math.Max(2, currentKeep / 2);
+                continue;
+            }
+        }
+
+        break;
+    }
 
     if (cacheEnabled && result.StatusCode is >= 200 and < 300 && !result.Body.Contains("\"type\":\"tool_use\""))
     {
-        WriteCache(backendRequestBody, cacheScope, result.Body, cacheDir, maxSizeMB, cacheTtlMinutes, logger);
+        WriteCache(effectiveRequestBody, cacheScope, result.Body, cacheDir, maxSizeMB, cacheTtlMinutes, logger);
     }
 
     if (result.StatusCode is >= 200 and < 300)
@@ -2931,6 +2968,18 @@ static async Task<TokenRefreshResult> RefreshKiroTokenAsync(
 /// 这样可以避免因对话太长导致上游返回 "high demand" / 529 / 503 等错误。
 /// 注意：截断后会调用 SanitizeToolUseResultPairs 确保 tool_use 和 tool_result 配对正确。
 /// </summary>
+static bool IsContextTooLongError(string body)
+{
+    if (string.IsNullOrEmpty(body))
+    {
+        return false;
+    }
+
+    return body.Contains("Input is too long", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("prompt is too long", StringComparison.OrdinalIgnoreCase)
+        || body.Contains("context_length_exceeded", StringComparison.OrdinalIgnoreCase);
+}
+
 static string TruncateMessagesIfNeeded(string requestBody, int maxBytes, int keepRecent, Microsoft.Extensions.Logging.ILogger logger)
 {
     if (Encoding.UTF8.GetByteCount(requestBody) <= maxBytes)
@@ -3121,7 +3170,91 @@ static List<JsonElement> SanitizeToolUseResultPairs(List<JsonElement> messages, 
         logger.LogWarning("移除了 {Count} 个孤立的 tool_result（没有对应的 tool_use）", removedCount);
     }
 
-    return sanitized;
+    // 第三遍：移除没有对应 tool_result 的孤立 tool_use（截断可能把某个 assistant 消息后续的 tool_result 裁掉，
+    // Kiro 会报 "Expected toolResult blocks ... for the following Ids"）。
+    var toolResultIds = new HashSet<string>();
+    foreach (var msg in sanitized)
+    {
+        if (!msg.TryGetProperty("role", out var roleEl) || roleEl.GetString() != "user")
+            continue;
+        if (!msg.TryGetProperty("content", out var contentEl) || contentEl.ValueKind != JsonValueKind.Array)
+            continue;
+
+        foreach (var block in contentEl.EnumerateArray())
+        {
+            if (block.TryGetProperty("type", out var typeEl) && typeEl.GetString() == "tool_result" &&
+                block.TryGetProperty("tool_use_id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+            {
+                var id = idEl.GetString();
+                if (!string.IsNullOrEmpty(id))
+                {
+                    toolResultIds.Add(id);
+                }
+            }
+        }
+    }
+
+    var sanitizedAssistants = new List<JsonElement>();
+    var removedToolUses = 0;
+
+    foreach (var msg in sanitized)
+    {
+        if (!msg.TryGetProperty("role", out var roleEl) || roleEl.GetString() != "assistant" ||
+            !msg.TryGetProperty("content", out var contentEl) || contentEl.ValueKind != JsonValueKind.Array)
+        {
+            sanitizedAssistants.Add(msg);
+            continue;
+        }
+
+        var hasOrphanToolUse = false;
+        var validBlocks = new List<object>();
+
+        foreach (var block in contentEl.EnumerateArray())
+        {
+            if (block.TryGetProperty("type", out var typeEl) && typeEl.GetString() == "tool_use")
+            {
+                var hasId = block.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String;
+                var id = hasId ? idEl.GetString() : null;
+                if (string.IsNullOrEmpty(id) || !toolResultIds.Contains(id))
+                {
+                    // 没有对应的 tool_result，移除这个 tool_use
+                    hasOrphanToolUse = true;
+                    removedToolUses++;
+                    continue;
+                }
+            }
+
+            validBlocks.Add(JsonSerializer.Deserialize<object>(block.GetRawText())!);
+        }
+
+        if (!hasOrphanToolUse)
+        {
+            sanitizedAssistants.Add(msg);
+            continue;
+        }
+
+        if (validBlocks.Count == 0)
+        {
+            // 整条 assistant 消息只剩孤立的 tool_use，直接丢弃
+            logger.LogDebug("移除空的 assistant 消息（所有 tool_use 都没有对应的 tool_result）");
+            continue;
+        }
+
+        var newMsg = new Dictionary<string, object?>
+        {
+            ["role"] = "assistant",
+            ["content"] = validBlocks
+        };
+        using var newDoc = JsonDocument.Parse(JsonSerializer.Serialize(newMsg));
+        sanitizedAssistants.Add(newDoc.RootElement.Clone());
+    }
+
+    if (removedToolUses > 0)
+    {
+        logger.LogWarning("移除了 {Count} 个孤立的 tool_use（没有对应的 tool_result）", removedToolUses);
+    }
+
+    return sanitizedAssistants;
 }
 
 /// <summary>
@@ -3375,6 +3508,13 @@ static void RecordUsage(
     {
         int inputTokens = 0, outputTokens = 0;
         using var doc = JsonDocument.Parse(responseBody);
+        // 优先记录后端实际返回的模型名（真实模型），取不到再回退到请求里的模型名
+        if (doc.RootElement.TryGetProperty("model", out var respModelEl) &&
+            respModelEl.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrEmpty(respModelEl.GetString()))
+        {
+            model = respModelEl.GetString()!;
+        }
         if (doc.RootElement.TryGetProperty("usage", out var usage))
         {
             if (usage.TryGetProperty("input_tokens", out var it))
